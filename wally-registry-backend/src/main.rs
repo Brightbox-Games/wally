@@ -265,6 +265,41 @@ pub fn server(figment: Figment) -> rocket::Rocket<Build> {
         .attach(Cors)
 }
 
+struct MetadataServerTokenProvider {
+    client: reqwest::Client,
+}
+
+#[derive(serde::Deserialize)]
+struct MetadataTokenResponse {
+    access_token: String,
+    expires_in: i64,
+}
+
+#[async_trait::async_trait]
+impl cloud_storage_lite::token_provider::TokenProvider for MetadataServerTokenProvider {
+    async fn get_token(
+        &self,
+    ) -> anyhow::Result<std::sync::Arc<cloud_storage_lite::token_provider::Token>> {
+        let resp: MetadataTokenResponse = self
+            .client
+            .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+            .header("Metadata-Flavor", "Google")
+            .send()
+            .await
+            .context("failed to contact GCP metadata server")?
+            .error_for_status()
+            .context("GCP metadata server returned error")?
+            .json()
+            .await
+            .context("failed to parse GCP metadata token response")?;
+
+        Ok(std::sync::Arc::new(cloud_storage_lite::token_provider::Token {
+            token: resp.access_token,
+            expiry: chrono::Utc::now() + chrono::TimeDelta::seconds(resp.expires_in),
+        }))
+    }
+}
+
 fn configure_gcs(bucket: String, cache_size: Option<u64>) -> anyhow::Result<GcsStorage> {
     use cloud_storage_lite::{
         Client,
@@ -274,11 +309,19 @@ fn configure_gcs(bucket: String, cache_size: Option<u64>) -> anyhow::Result<GcsS
         },
     };
 
-    let token_provider = RenewingTokenProvider::new(OAuthTokenProvider::new(
-        ServiceAccount::read_from_canonical_env()?,
-        SCOPE_STORAGE_FULL_CONTROL,
-    )?);
-    let client = Client::new(token_provider).into_bucket_client(bucket);
+    let client = if std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").is_some() {
+        let token_provider = RenewingTokenProvider::new(OAuthTokenProvider::new(
+            ServiceAccount::read_from_canonical_env()?,
+            SCOPE_STORAGE_FULL_CONTROL,
+        )?);
+        Client::new(token_provider).into_bucket_client(bucket)
+    } else {
+        println!("Using GCP metadata server credentials for GCS (keyless Cloud Run SA)");
+        let token_provider = RenewingTokenProvider::new(MetadataServerTokenProvider {
+            client: reqwest::Client::new(),
+        });
+        Client::new(token_provider).into_bucket_client(bucket)
+    };
 
     Ok(GcsStorage::new(client, cache_size))
 }
